@@ -183,7 +183,29 @@ def feed_today(day: str) -> tuple[list[dict], bool]:
         doc = json.loads((FEED_REPO / "feed" / f"{day}.json").read_text(encoding="utf-8"))
     except (OSError, ValueError, subprocess.SubprocessError):
         return [], False
+    if isinstance(doc, dict) and "boxes" in doc:   # 2026-12-22: 목록은 암호문이다 -- 이 명의의 CLAIM_KEY 로 잠긴 상자를 연다
+        key = claim_key()
+        opened = next((d for d in (open_box(key, b) for b in doc.get("boxes") or []) if isinstance(d, dict)), None) if key else None
+        if opened is None:
+            _feed_key_alert(day)
+            return [], False
+        doc = opened
     return [e for e in doc.get("events") or [] if isinstance(e, dict) and e.get("url")], bool(doc.get("complete"))
+
+
+def _feed_key_alert(day: str) -> None:
+    """목록을 못 열면 하루 한 번 알린다: 이 명의 .env 를 명의1 PC 로 복사해야 명의1 이 이 명의용 상자를 만든다."""
+    mark = P2 / "feed_key_alert.txt"
+    try:
+        if mark.read_text(encoding="utf-8").strip() == day:
+            return
+    except OSError:
+        pass
+    P2.mkdir(exist_ok=True)
+    mark.write_text(day, encoding="utf-8")
+    log("오늘 목록을 열지 못함(이 명의 키로 잠긴 상자 없음)")
+    send(f"🔑 {WHO}: 오늘 목록을 열지 못했어요. 이 PC 의 {P2 / '.env'} 파일을 명의1 PC 의 같은 위치로 복사해 주세요"
+         " (명의1 PC 가 이 키로 목록을 잠가 올려야 이 PC 가 엽니다. 당첨 폼 전달에도 같은 키를 씁니다).")
 
 
 def _kakao(e: dict) -> bool:
