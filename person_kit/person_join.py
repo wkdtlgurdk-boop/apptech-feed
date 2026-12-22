@@ -170,7 +170,7 @@ def _p1_not_submitted(did: str) -> bool:
 
 
 FEED_REPO = Path(os.environ.get("APPTECH_FEED_REPO") or _kit_env().get("APPTECH_FEED_REPO") or (Path.home() / "apptech-feed"))
-FEED_URL = "https://github.com/wkdtlgurdk-boop/apptech-feed.git"
+FEED_URL = "https://github.com/apptech-feed-org/apptech-feed.git"   # 2026-12-23: 이름 없는 조직으로 옮김
 
 
 def feed_today(day: str) -> tuple[list[dict], bool]:
@@ -179,6 +179,11 @@ def feed_today(day: str) -> tuple[list[dict], bool]:
         if not (FEED_REPO / ".git").exists():
             subprocess.run(["git", "clone", "-q", FEED_URL, str(FEED_REPO)], capture_output=True, timeout=180)
         else:
+            cur = subprocess.run(["git", "-C", str(FEED_REPO), "remote", "get-url", "origin"], capture_output=True, text=True, timeout=30).stdout.strip()
+            if cur and cur != FEED_URL:   # 옛 주소로 받아 둔 사본 -> 새 리포로 갈아탄다
+                subprocess.run(["git", "-C", str(FEED_REPO), "remote", "set-url", "origin", FEED_URL], capture_output=True, timeout=30)
+                subprocess.run(["git", "-C", str(FEED_REPO), "fetch", "-q", "origin"], capture_output=True, timeout=120)
+                subprocess.run(["git", "-C", str(FEED_REPO), "reset", "-q", "--hard", "origin/main"], capture_output=True, timeout=60)
             subprocess.run(["git", "-C", str(FEED_REPO), "pull", "--ff-only", "-q"], capture_output=True, timeout=120)
         doc = json.loads((FEED_REPO / "feed" / f"{day}.json").read_text(encoding="utf-8"))
     except (OSError, ValueError, subprocess.SubprocessError):
