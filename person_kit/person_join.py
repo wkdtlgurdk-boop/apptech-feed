@@ -811,7 +811,151 @@ JOB=
 ORG_TYPE=
 WORKPLACE=
 INSTAGRAM_TAG=
+
+# 당첨 폼 전달 키(자동으로 만들어짐). 이 .env 파일을 명의1 PC 의 같은 위치(~/.apptech-p<번호>/.env)에 복사해 두세요.
+CLAIM_KEY=
 """
+
+
+# ---------------------------------------------------------------- 당첨 폼 (2026-12-22 지시)
+# 명의1 PC 가 이 명의 당첨을 찾으면 공개 리포 claims/claims.json 에 이 명의 키(CLAIM_KEY)로 잠근 할 일을 올린다.
+# 여기서 열어 이 PC 의 네이버 쿠키·브라우저로 폼을 내고 결과를 알린다. 암호 함수는 명의1 쪽 claim_relay.py 와 같아야 한다.
+CLAIMS_FILE = FEED_REPO / "claims" / "claims.json"
+CLAIMS_DONE = P2 / "claims_done.json"
+CLAIM_TRIES = 3
+
+
+def claim_key() -> str:
+    """이 명의의 전달 키. 없으면 만들어 .env 에 적고 알린다(명의1 PC 로 .env 를 복사해야 전달이 된다)."""
+    import secrets
+    v = person().get("CLAIM_KEY", "").strip()
+    if len(v) >= 32:
+        return v
+    env = P2 / ".env"
+    if not env.exists():
+        return ""
+    v = secrets.token_hex(32)
+    txt = env.read_text(encoding="utf-8-sig")
+    lines = [ln for ln in txt.splitlines() if not ln.strip().startswith("CLAIM_KEY=")]
+    env.write_text("\n".join(lines + [f"CLAIM_KEY={v}"]) + "\n", encoding="utf-8")
+    send(f"🔑 {WHO}: 당첨 폼 전달 키를 만들었어요. 이 PC 의 {env} 파일을 명의1 PC 의 같은 위치로 복사해 주세요"
+         " (복사해야 명의1 PC 가 찾은 당첨 폼을 이 PC 가 받아 냅니다).")
+    return v
+
+
+def open_box(key_hex: str, box: dict) -> dict | None:
+    import base64, hashlib, hmac
+    try:
+        k = bytes.fromhex(key_hex)
+        enc, mac = hmac.new(k, b"enc", hashlib.sha256).digest(), hmac.new(k, b"mac", hashlib.sha256).digest()
+        nonce, ct, tag = (base64.b64decode(box[x]) for x in ("n", "c", "t"))
+        if not hmac.compare_digest(hmac.new(mac, nonce + ct, hashlib.sha256).digest()[:16], tag):
+            return None
+        ks, i = b"", 0
+        while len(ks) < len(ct):
+            ks += hmac.new(enc, nonce + i.to_bytes(4, "big"), hashlib.sha256).digest()
+            i += 1
+        return json.loads(bytes(a ^ b for a, b in zip(ct, ks)).decode("utf-8"))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def pending_claims(today: date) -> list[dict]:
+    key = claim_key()
+    if not key:
+        return []
+    try:
+        boxes = json.loads(CLAIMS_FILE.read_text(encoding="utf-8")).get("boxes") or []
+    except (OSError, ValueError):
+        return []
+    done = _read_json(CLAIMS_DONE, {})
+    out = []
+    for b in boxes:
+        job = open_box(key, b)
+        if not job or not job.get("form") or str(job.get("until") or "9999") < today.isoformat():
+            continue
+        st = done.get(job.get("id")) or {}
+        if st.get("ok") or int(st.get("tries") or 0) >= CLAIM_TRIES:
+            continue
+        out.append(job)
+    return out
+
+
+CLAIM_SHOT_PROMPT = """{who} 의 앱테크 이벤트 당첨자 정보 폼에 사진을 올려야 한다. 이 PC 의 {label}(로그인된 {who} 계정)에서 사진 칸마다 필요한 화면을 찍는다.
+1. 맨 처음 select_browser 를 deviceId {browser} 로 부른다(ToolSearch 로 불러온다). 실패하면 {{"no_browser": true}} 만 답한다. 다른 브라우저로 바꾸지 않는다.
+이벤트: {title}
+당첨 명단에 나온 이 명의 아이디: {hits}
+이 명의 계정: {accounts}
+사진 칸(폼에 적힌 그대로):
+{asks}
+- '아이디 인증' 칸: 당첨된 플랫폼의 이 명의 채널·프로필 화면(아이디가 보이게).
+- '구독'·'팔로우' 인증 칸: 그 기관의 채널·계정을 열어 '구독중'·'팔로잉'이 보이게. 안 돼 있으면 누르고 찍는다.
+- 그 밖의 칸은 칸이 말하는 화면을 찾아 찍는다. 못 찾으면 그 칸은 비운다(지어내지 않는다).
+- 찍기 전에 화면이 다 뜰 때까지 기다리고 마우스를 버튼에서 치운다. computer screenshot 에 save_to_disk=true. 끝나면 연 탭을 닫는다.
+마지막에 JSON 하나만: {{"captures": [{{"칸": "사진 칸 제목", "path": "저장된 파일 경로"}}]}}"""
+
+
+def claim_shots(job: dict) -> list[str]:
+    """폼에 사진 칸이 있으면 이 PC 브라우저로 찍는다. 찍은 파일 경로들."""
+    try:
+        asks = [a for a in (nf.form_asks([job["form"]]).get(job["form"]) or []) if a.startswith("[사진]")]
+    except Exception:  # noqa: BLE001
+        asks = []
+    if not asks:
+        return []
+    p = person()
+    browser = (P2 / "browser_id.txt").read_text(encoding="utf-8").strip()
+    accounts = {"인스타": [p.get("INSTAGRAM", "")], "유튜브": [p.get("YOUTUBE", "")]}
+    got = run_claude(CLAIM_SHOT_PROMPT.format(who=WHO, label=LABEL, browser=browser, title=job.get("title", ""),
+                                              hits=", ".join(job.get("hits") or []) or "-",
+                                              accounts=json.dumps(accounts, ensure_ascii=False),
+                                              asks="\n".join(f"- {a.replace('[사진] ', '')}" for a in asks)))
+    out = []
+    cap = P2 / "captures"
+    cap.mkdir(exist_ok=True)
+    for i, c in enumerate(got.get("captures") or []):
+        src = Path(str((c or {}).get("path") or ""))
+        if src.is_file():
+            dst = cap / f"{date.today():%m%d}_당첨_{re.sub(r'[^0-9A-Za-z가-힣]+', '_', job.get('title', ''))[:24]}_{i}{src.suffix}"
+            try:
+                dst.write_bytes(src.read_bytes())
+                out.append(str(dst))
+            except OSError:
+                out.append(str(src))
+    return out
+
+
+def do_claims(today: date) -> int:
+    """받은 당첨 폼을 낸다. 낸 건수. 결과(제출 화면)는 naver_form.claim 이 텔레그램으로 보낸다."""
+    jobs = pending_claims(today)
+    if not jobs:
+        return 0
+    log(f"당첨 폼 {len(jobs)}건 받음")
+    started = not browser_running() and start_browser()
+    done = _read_json(CLAIMS_DONE, {})
+    n = 0
+    try:
+        for job in jobs:
+            proofs = claim_shots(job)
+            nf._claim_captures = lambda *a, **k: []   # 사본의 캡처는 명의1 크롬 기준이라 쓰지 않는다(위에서 이 PC 브라우저로 찍음)
+            try:
+                res = nf.claim(job["form"], f"[{WHO}] {job.get('title', '')}", job.get("hits") or [],
+                               wait_hours=0.05, notify=True, proofs=proofs)
+            except Exception as exc:  # noqa: BLE001
+                res = {"status": "error", "reason": repr(exc)}
+            st = done.get(job["id"]) or {}
+            ok = res.get("status") == "done"
+            done[job["id"]] = {"ok": ok, "tries": int(st.get("tries") or 0) + 1, "at": datetime.now().isoformat(timespec="minutes"),
+                               "title": job.get("title", "")[:60], "reason": str(res.get("reason") or "")[:200]}
+            _write_json(CLAIMS_DONE, done)
+            n += ok
+            if not ok and done[job["id"]]["tries"] >= CLAIM_TRIES:
+                send(f"⚠️ {WHO} 당첨 폼을 {CLAIM_TRIES}번 시도했지만 못 냈어요 — 직접 입력해 주세요\n"
+                     f"<b>{job.get('title', '')}</b>\n{job['form']}\n{str(res.get('reason') or '')[:150]}")
+    finally:
+        if started:
+            close_browser()
+    return n
 
 
 def setup() -> int:
@@ -822,6 +966,9 @@ def setup() -> int:
         print(f"[1] 양식을 만들었습니다 -> {env}\n    메모장으로 열어 값을 채우세요.")
     else:
         print(f"[1] 이미 있습니다 -> {env}")
+    if env.exists() and person().get("NAME"):
+        claim_key()
+        print(f"    당첨 폼 전달 키(CLAIM_KEY)가 {env} 에 있습니다. 이 파일을 명의1 PC 의 같은 위치로 복사해 주세요.")
     feed_today("")   # 공개 리포 apptech-feed 가 없으면 받는다
     if not (FEED_REPO / ".git").exists():
         print(f"[2] 경고: {FEED_REPO} 에 공개 리포를 받지 못했습니다. 인터넷·git 을 확인하거나 git clone {FEED_URL} 을 직접 하세요.")
@@ -913,6 +1060,10 @@ def main() -> int:
     if person().get("INSTAGRAM"):
         write_profile(person())
     sent = pending_forms(today)
+    try:   # 2026-12-22: 명의1 PC 가 찾아 보낸 당첨 폼을 먼저 낸다
+        do_claims(today)
+    except Exception as exc:  # noqa: BLE001
+        log(f"당첨 폼 처리 실패: {exc!r}")
     if args.forms:
         if sent:
             send(report(sent, len(rows)))
